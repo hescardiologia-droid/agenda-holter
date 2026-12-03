@@ -1,6 +1,6 @@
 // Service worker: guarda la "cáscara" de la app para que abra aunque la conexión falle.
 // Nunca guarda la agenda ni datos de pacientes: solo los archivos de la propia app.
-const CACHE = 'agenda-holter-v1';
+const CACHE = 'agenda-holter-v1.1';
 const ARCHIVOS = ['./', 'index.html', 'styles.css', 'app.js', 'config.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {

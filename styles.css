@@ -116,6 +116,33 @@ input:disabled, select:disabled { background: #f4f6f8; color: var(--tinta-2); }
 .lista-hoy .crece { flex: 1 1 220px; min-width: 0; }
 .cupo-n { width: 30px; height: 30px; border-radius: 50%; background: var(--marca-suave); color: var(--marca-osc); display: grid; place-items: center; font-weight: 800; flex: none; }
 .dias-prox { display: grid; gap: 8px; }
+.accesos { display: flex; flex-wrap: wrap; gap: 10px; align-items: stretch; margin-bottom: 12px; }
+.accesos .buscador { flex: 1 1 280px; margin: 0; }
+.accesos .btn.grande { padding: 10px 16px; font-size: 15.5px; }
+.titulo-seccion { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin: 22px 2px 10px; }
+.titulo-seccion h2 { margin: 0; font-size: 20px; }
+.titulo-seccion .btn { margin-left: auto; }
+.agendar-dia { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 12px; }
+/* Agenda del mes dividida por días */
+.lista-mes { display: grid; gap: 10px; }
+.bloque-dia, .bloque-cerrado { scroll-margin-top: 84px; }
+.bloque-dia { background: #fff; border: 1px solid var(--linea); border-radius: 12px; box-shadow: var(--sombra); overflow: hidden; }
+.bloque-dia.hoy { border-color: var(--marca); box-shadow: 0 0 0 2px rgba(12, 113, 120, .25); }
+.bloque-dia.pasado { background: #fafbfc; }
+.bloque-cab { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 10px 14px; border-bottom: 1px solid #edf0f3; }
+.bloque-cab .f { font-weight: 700; color: var(--tinta); text-decoration: none; font-size: 15.5px; }
+.bloque-cab .btn { margin-left: auto; }
+.filas-dia { list-style: none; margin: 0; padding: 0; }
+.filas-dia li { display: flex; align-items: center; gap: 12px; padding: 8px 14px; border-bottom: 1px solid #f1f3f5; flex-wrap: wrap; }
+.filas-dia li:last-child { border-bottom: 0; }
+.filas-dia li.exceso { background: var(--alerta-suave); }
+.filas-dia .crece { flex: 1 1 260px; min-width: 0; }
+.filas-dia .bloque-tel { display: block; margin-top: 1px; }
+.bloque-dia .sin-citas { margin: 0; padding: 10px 14px; }
+.bloque-cerrado { padding: 9px 14px; border: 1.5px dashed var(--linea); border-radius: 10px; color: var(--tinta-2); font-size: 14px;
+  background: repeating-linear-gradient(135deg, #f6f8f9, #f6f8f9 6px, #eef1f3 6px, #eef1f3 12px); }
+.destello { animation: destello 1.6s ease-out; }
+@keyframes destello { 0% { box-shadow: 0 0 0 4px rgba(12, 113, 120, .55); } 100% { box-shadow: var(--sombra); } }
 .dia-prox { display: grid; grid-template-columns: 130px 1fr 150px; gap: 12px; align-items: center; background: #fff; border: 1px solid var(--linea); border-radius: 10px; padding: 10px 14px; color: inherit; text-decoration: none; }
 .dia-prox:hover { border-color: var(--marca); }
 .dia-prox .f { font-weight: 650; }
@@ -163,6 +190,20 @@ input:disabled, select:disabled { background: #f4f6f8; color: var(--tinta-2); }
 .cal-dia.pasado.nolaborable { background: transparent; border-color: transparent; }
 .cal-dia.hoy { box-shadow: 0 0 0 3px var(--marca); }
 .vacio-dia { background: transparent; border: 0; min-height: 0; }
+/* Calendario para elegir la fecha (formulario) */
+.calendario.eligiendo .cal-dia { font: inherit; text-align: left; cursor: pointer; min-height: 74px; }
+.calendario.eligiendo .cal-dia.bloqueado { cursor: not-allowed; }
+.calendario.eligiendo .cal-dia.bloqueado:not(.pasado):not(.nolaborable):not(.cerrado) { opacity: .75; }
+.calendario.eligiendo .cal-dia.elegido { background: var(--marca); border-color: var(--marca); color: #fff; box-shadow: 0 0 0 3px rgba(12, 113, 120, .3); }
+.calendario.eligiendo .cal-dia.elegido .ocup, .calendario.eligiendo .cal-dia.elegido .mot { color: #fff; }
+.calendario.eligiendo .cal-dia.elegido .pista { background: rgba(255, 255, 255, .35); }
+.calendario.eligiendo .cal-dia.elegido .pista .relleno { background: #fff; }
+.cal-nav { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+.cal-nav b { font-size: 17px; min-width: 170px; text-align: center; }
+.cal-nav .btn[aria-label] { min-width: 44px; font-size: 20px; padding: 4px 12px; }
+.fila-fecha { margin-top: 14px; max-width: 520px; }
+.fila-fecha .campo { margin: 0; }
+.fila-fecha input { max-width: 200px; font-size: 17px; letter-spacing: .03em; }
 
 /* Agenda del día */
 .slots { display: grid; gap: 10px; }
@@ -302,7 +343,10 @@ input[type=file] { max-width: 100%; }
   .cal-dia .marca-hoy { display: none; }
   .cal-dia .ocup { font-size: 13.5px; }
   .cal-dia .mot { font-size: 10px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; }
-  .cal-dia.libre .mot, .cal-dia.pocos .mot, .cal-dia.lleno .mot { display: none; }
+  .cal-dia.libre .mot, .cal-dia.pocos .mot, .cal-dia.lleno .mot, .cal-dia.sobre .mot { font-size: 9.5px; display: block; white-space: nowrap; overflow: hidden; letter-spacing: -.01em; }
+  .calendario.eligiendo .cal-dia { min-height: 62px; }
+  .accesos .btn.grande { flex: 1 1 auto; }
+  .titulo-seccion .btn { margin-left: 0; }
   .cal-dia .pista { height: 4px; }
   .leyenda { font-size: 12px; gap: 4px 10px; }
 }

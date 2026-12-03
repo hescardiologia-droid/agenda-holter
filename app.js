@@ -210,10 +210,7 @@
       err.textContent = '';
       try {
         const r = await conBoton(btn, function () { return api('login', { usuario: usuario.value, clave: clave.value }); });
-        S.token = r.token;
-        S.usuario = r.usuario;
-        guardarToken(r.token);
-        await iniciar();
+        await entrar(r);
       } catch (e) { mostrarError(err, e); }
     } },
       h('img', { src: 'icons/icon-192.png', alt: '' }),
@@ -269,7 +266,7 @@
     cols.forEach(function (c, i) { o[c] = arr[i] === undefined ? '' : String(arr[i]); });
     return o;
   }
-  /** Índices por fecha: citas vigentes (ordenadas por cupo) y canceladas. */
+  /** Índices por fecha: citas vigentes en su orden de llegada y canceladas. */
   function indexar() {
     const por = new Map(), can = new Map();
     S.citas.forEach(function (c) {
@@ -277,19 +274,28 @@
       if (!m.has(c.fecha)) m.set(c.fecha, []);
       m.get(c.fecha).push(c);
     });
-    por.forEach(function (l) { l.sort(function (a, b) { return Number(a.cupo) - Number(b.cupo); }); });
+    por.forEach(function (l) { l.sort(function (a, b) { return Number(a.cupo) - Number(b.cupo) || (a.creado < b.creado ? -1 : 1); }); });
     S.porFecha = por;
     S.canceladas = can;
   }
   function integrar(c) { S.citas.set(c.id, c); indexar(); }
-
-  async function aplicarInicio() {
-    const r = await api('inicio');
+  function aplicarCitas(r) {
+    const m = new Map();
+    r.filas.forEach(function (arr) { const o = aObjeto(r.columnas, arr); m.set(o.id, o); });
+    S.citas = m;
+    indexar();
+    S.hoy = r.fecha || S.hoy;
+    S.sincronizado = r.hora;
+    S.errorCarga = '';
+  }
+  /** Paquete de inicio: usuario, configuración y la agenda completa (todo en una sola respuesta). */
+  function aplicarInicio(r) {
     S.usuario = r.usuario;
     S.hoy = r.fecha;
     S.config = r.config;
     S.lugares = r.lugares || [];
     S.motivos = r.motivos_cancelacion || [];
+    if (r.citas) aplicarCitas(r.citas);
   }
   function escribiendo() {
     const a = document.activeElement;
@@ -300,14 +306,7 @@
     S.cargando = true;
     if (!silencioso) pintar();
     try {
-      const r = await api('citas.listar');
-      const m = new Map();
-      r.filas.forEach(function (arr) { const o = aObjeto(r.columnas, arr); m.set(o.id, o); });
-      S.citas = m;
-      indexar();
-      S.hoy = r.fecha || S.hoy;
-      S.sincronizado = r.hora;
-      S.errorCarga = '';
+      aplicarCitas(await api('citas.listar'));
     } catch (e) {
       if (e.code !== 'SESION') S.errorCarga = e.message;
     }
@@ -315,16 +314,27 @@
     const enForm = S.form && !S.form.resultado && (ruta()[0] === 'agendar' || ruta()[0] === 'editar');
     if (S.token && !(silencioso && (modalesAbiertos() || escribiendo() || (enForm && S.form.sucio)))) pintar();
   }
+  /** Abre la app con un solo viaje al servidor: "inicio" ya trae la agenda. */
   async function iniciar() {
+    let r;
     try {
-      await aplicarInicio();
+      r = await api('inicio');
     } catch (e) {
       if (e.code !== 'SESION') pintarAcceso(e.message);
       return;
     }
+    aplicarInicio(r);
     pintar();
-    if (S.usuario.debe_cambiar) return;
-    await sincronizar();
+    if (!r.citas && !S.usuario.debe_cambiar) await sincronizar();   // servidor anterior a la versión 1.1
+  }
+  /** Después de ingresar o de entrar desde SIC: la respuesta ya trae la agenda, no hace falta otra llamada. */
+  function entrar(r) {
+    S.token = r.token;
+    S.usuario = r.usuario;
+    guardarToken(r.token);
+    if (r.inicio) { aplicarInicio(r.inicio); pintar(); return Promise.resolve(); }
+    if (r.usuario.debe_cambiar) { pintar(); return Promise.resolve(); }
+    return iniciar();
   }
 
   /* ============================== agenda: cupos y días ============================== */
@@ -335,20 +345,21 @@
     if (e) return { cupos: Number(e.cupos), especial: true, motivo: e.motivo };
     return { cupos: Number(c.semana[diaSemana(fecha)] || 0), especial: false, motivo: '' };
   }
+  /** Citas vigentes de un día, en el orden en que se agendaron. */
   function citasDia(fecha) { return S.porFecha.get(fecha) || []; }
+  /** El cupo que se muestra es el lugar de la cita en la lista de su día (1, 2, 3…), por orden de llegada. */
+  function posicion(c) { const i = citasDia(c.fecha).indexOf(c); return i >= 0 ? i + 1 : 0; }
   /** Resumen de un día. clase: libre | pocos | lleno | cerrado | nolaborable | sobre */
   function resumenDia(fecha) {
     const d = cuposDia(fecha);
     const citas = citasDia(fecha);
-    const usados = citas.map(function (c) { return Number(c.cupo); });
-    const libres = [];
-    for (let n = 1; n <= d.cupos; n++) if (usados.indexOf(n) < 0) libres.push(n);
-    const exceso = citas.filter(function (c) { return Number(c.cupo) > d.cupos; });
+    const libres = Math.max(0, d.cupos - citas.length);
+    const exceso = citas.slice(d.cupos);          // las últimas en llegar, si el día quedó con menos cupos
     let clase;
     if (exceso.length) clase = 'sobre';
     else if (d.cupos === 0) clase = d.especial ? 'cerrado' : 'nolaborable';
-    else if (!libres.length) clase = 'lleno';
-    else if (libres.length === 1) clase = 'pocos';
+    else if (!libres) clase = 'lleno';
+    else if (libres === 1) clase = 'pocos';
     else clase = 'libre';
     return { fecha: fecha, cupos: d.cupos, especial: d.especial, motivo: d.motivo, citas: citas, ocupadas: citas.length, libres: libres, exceso: exceso, clase: clase };
   }
@@ -357,15 +368,9 @@
   function proximosConCupo(desde, cuantos) {
     const out = [];
     for (let k = 0; k < 400 && out.length < cuantos; k++) {
-      const f = sumarDias(desde, k);
-      const r = resumenDia(f);
-      if (r.libres.length) out.push(r);
+      const r = resumenDia(sumarDias(desde, k));
+      if (r.libres) out.push(r);
     }
-    return out;
-  }
-  function proximosDeAgenda(desde, cuantos) {
-    const out = [];
-    for (let k = 0; k < 400 && out.length < cuantos; k++) { const f = sumarDias(desde, k); if (esDiaDeAgenda(f)) out.push(resumenDia(f)); }
     return out;
   }
   /** Días desde hoy con citas que ya no caben: el día quedó sin atención o con menos cupos. */
@@ -378,8 +383,28 @@
     });
     return out.sort(function (a, b) { return a.fecha < b.fecha ? -1 : 1; });
   }
+  /** ¿Entre dos fechas (sin incluirlas) solo hay días que normalmente no tienen cupos? */
+  function soloDiasSinCupoEntre(a, b) {
+    if (diasEntre(a, b) > 14) return false;
+    for (let f = sumarDias(a, 1); f < b; f = sumarDias(f, 1)) if (Number(S.config.semana[diaSemana(f)] || 0) > 0) return false;
+    return true;
+  }
+  /** Agrupa fechas especiales seguidas (mismo motivo y cupos) en rangos "desde – hasta". */
+  function agruparEspeciales(lista) {
+    const out = [];
+    lista.forEach(function (e) {
+      const g = out[out.length - 1];
+      if (g && g.cupos === Number(e.cupos) && g.motivo === e.motivo && soloDiasSinCupoEntre(g.hasta, e.fecha)) { g.fechas.push(e.fecha); g.hasta = e.fecha; }
+      else out.push({ desde: e.fecha, hasta: e.fecha, cupos: Number(e.cupos), motivo: e.motivo, fechas: [e.fecha] });
+    });
+    return out;
+  }
+  function textoRango(desde, hasta) {
+    if (desde === hasta) return mayuscula(fechaMedia(desde));
+    return mayuscula(fechaMedia(desde)) + ' – ' + fechaMedia(hasta);
+  }
   function textoCita(c) {
-    return 'Cita para monitoreo Holter\n' + mayuscula(fechaLarga(c.fecha)) + ' · cupo ' + c.cupo + '\nPaciente: ' + c.nombre +
+    return 'Cita para monitoreo Holter\n' + mayuscula(fechaLarga(c.fecha)) + '\nPaciente: ' + c.nombre +
       (c.expediente ? ' (expediente ' + c.expediente + ')' : '') + '\nServicio de Cardiología · consulta externa';
   }
 
@@ -439,46 +464,36 @@
     const ahora = new Date().getHours();
     const saludo = ahora < 12 ? 'Buenos días' : ahora < 18 ? 'Buenas tardes' : 'Buenas noches';
     const primerLibre = proximosConCupo(hoy(), 1)[0];
-    const finSemana = sumarDias(hoy(), 7 - diaSemana(hoy()));
-    let citasSemana = 0, libresSemana = 0;
-    for (let f = hoy(); f <= finSemana; f = sumarDias(f, 1)) { const r = resumenDia(f); citasSemana += r.ocupadas; libresSemana += r.libres.length; }
     const buscar = h('input', { id: 'in-buscar-inicio', type: 'search', placeholder: 'Expediente o nombre', autocomplete: 'off', 'aria-label': 'Buscar paciente por expediente o nombre' });
     const revisar = puedeAgendar() ? diasPorRevisar() : [];
+    // Próximos días de atención: solo los que quedan de la semana actual (hasta el domingo).
+    const domingo = sumarDias(hoy(), 7 - diaSemana(hoy()));
+    const semana = [];
+    for (let f = sumarDias(hoy(), 1); f <= domingo; f = sumarDias(f, 1)) if (esDiaDeAgenda(f) || cuposDia(f).especial) semana.push(resumenDia(f));
+    const siguiente = semana.length ? null : (function () { for (let k = 1; k < 60; k++) { const f = sumarDias(domingo, k); if (esDiaDeAgenda(f)) return resumenDia(f); } return null; })();
 
     agregar(main, [
       h('div', { class: 'saludo' }, h('h2', null, saludo + ', ' + String(S.usuario.nombre || '').split(' ').slice(0, 2).join(' ')), h('span', null, mayuscula(fechaLarga(hoy())))),
       revisar.length ? h('div', { class: 'aviso alerta', id: 'aviso-revisar' }, h('strong', null, plural(revisar.reduce(function (a, r) { return a + r.exceso.length; }, 0), 'cita necesita', 'citas necesitan') + ' otra fecha'),
         'Están en días que quedaron sin atención o con menos cupos: ',
         revisar.map(function (r, i) { return [i ? ', ' : '', h('a', { href: '#/dia/' + r.fecha }, fechaMedia(r.fecha) + (r.motivo ? ' (' + r.motivo + ')' : ''))]; }), '.') : null,
-      h('form', { class: 'buscador', role: 'search', onsubmit: function (ev) { ev.preventDefault(); S.busqueda = buscar.value; location.hash = '#/buscar'; } },
-        buscar, h('button', { class: 'btn oscuro', type: 'submit' }, 'Buscar')),
-      h('div', { class: 'modulos' },
-        puedeAgendar() ? h('a', { class: 'modulo principal', href: '#/agendar', id: 'mod-agendar' }, h('span', { class: 'ico', 'aria-hidden': 'true' }, '+'), h('span', { class: 'nombre' }, 'Agendar cita'),
-          primerLibre ? h('span', { class: 'cifra' }, mayuscula(fechaMedia(primerLibre.fecha)), h('small', null, 'primer cupo libre')) : h('span', { class: 'cifra' }, '—'),
-          h('span', { class: 'nota' }, primerLibre ? plural(primerLibre.libres.length, 'cupo libre', 'cupos libres') + ' ese día' : 'No hay cupos libres en el próximo año')) : null,
-        h('a', { class: 'modulo', href: '#/agenda/' + hoy().slice(0, 7), id: 'mod-agenda' }, h('span', { class: 'ico', 'aria-hidden': 'true' }, '▦'), h('span', { class: 'nombre' }, 'Agenda del mes'),
-          h('span', { class: 'cifra' }, citasSemana, h('small', null, plural(citasSemana, 'cita', 'citas') + ' esta semana')),
-          h('span', { class: 'nota' }, plural(libresSemana, 'cupo libre', 'cupos libres') + ' de hoy al domingo')),
-        esAdmin() ? h('a', { class: 'modulo', href: '#/admin', id: 'mod-admin' }, h('span', { class: 'ico', 'aria-hidden': 'true' }, '⚙'), h('span', { class: 'nombre' }, 'Administración'),
-          h('span', { class: 'nota' }, 'Usuarios, días y cupos de atención, importar la agenda anterior')) : null),
-      h('h3', { class: 'seccion-t' }, 'Hoy · ' + fechaLarga(hoy())),
-      panelDiaCompacto(hoy()),
-      h('h3', { class: 'seccion-t' }, 'Próximos días de atención'),
-      listaProximos(proximosDeAgenda(sumarDias(hoy(), 1), 8))
+      h('div', { class: 'accesos' },
+        puedeAgendar() ? h('a', { class: 'btn primario grande', href: '#/agendar', id: 'mod-agendar' }, '+ Agendar cita') : null,
+        h('a', { class: 'btn grande', href: '#/agenda/' + hoy().slice(0, 7), id: 'mod-agenda' }, 'Agenda del mes'),
+        esAdmin() ? h('a', { class: 'btn grande', href: '#/admin', id: 'mod-admin' }, 'Administración') : null,
+        h('form', { class: 'buscador', role: 'search', onsubmit: function (ev) { ev.preventDefault(); S.busqueda = buscar.value; location.hash = '#/buscar'; } },
+          buscar, h('button', { class: 'btn oscuro', type: 'submit' }, 'Buscar'))),
+      puedeAgendar() ? h('p', { class: 'tenue', id: 'primer-libre', style: 'margin:-4px 2px 4px' }, primerLibre
+        ? ['Primer cupo libre: ', h('a', { href: '#/agendar/' + primerLibre.fecha }, fechaLarga(primerLibre.fecha)), ' (' + plural(primerLibre.libres, 'cupo libre', 'cupos libres') + ').']
+        : 'No hay cupos libres en el próximo año.') : null,
+      h('div', { class: 'titulo-seccion' }, h('h2', null, 'Agenda de hoy'), h('span', { class: 'tenue' }, mayuscula(fechaLarga(hoy()))),
+        citasDia(hoy()).length ? h('a', { class: 'btn chico', href: '#/dia/' + hoy() }, 'Imprimir o ver el día') : null),
+      agendaDelDia(hoy(), true),
+      h('h3', { class: 'seccion-t' }, 'Próximos días de atención de esta semana'),
+      semana.length ? listaProximos(semana)
+        : h('div', { class: 'panel vacio-panel', id: 'semana-vacia' }, 'No quedan días de atención esta semana.',
+          siguiente ? [' El próximo es el ', h('a', { href: '#/dia/' + siguiente.fecha }, fechaLarga(siguiente.fecha)), ' (' + textoOcupacion(siguiente).toLowerCase() + ').'] : null)
     ]);
-  }
-  function panelDiaCompacto(fecha) {
-    const r = resumenDia(fecha);
-    if (!r.citas.length) {
-      return h('div', { class: 'panel vacio-panel' }, r.cupos === 0 ? (r.especial ? 'Hoy no hay atención: ' + r.motivo + '.' : 'Hoy no hay cupos de Holter.')
-        : 'Sin citas agendadas para hoy (' + plural(r.cupos, 'cupo libre', 'cupos libres') + ').',
-        ' ', h('a', { href: '#/dia/' + fecha }, 'Ver el día'));
-    }
-    return h('div', { class: 'tabla-caja' }, h('ul', { class: 'lista-hoy' }, r.citas.map(function (c) {
-      return h('li', null, h('a', { href: '#/dia/' + fecha, onclick: function () { S.resaltar = c.id; } },
-        h('span', { class: 'cupo-n' }, c.cupo), h('span', { class: 'crece' }, h('b', null, c.nombre), h('span', { class: 'tenue' }, ' · exp. ' + c.expediente)),
-        h('span', { class: 'tenue' }, c.telefono ? 'Tel. ' + c.telefono : ''), h('span', { class: 'tenue solo-ancho' }, c.medico)));
-    })), h('div', { class: 'pie-tabla' }, h('span', null, plural(r.ocupadas, 'cita', 'citas') + ' · ' + plural(r.libres.length, 'cupo libre', 'cupos libres')), h('a', { href: '#/dia/' + fecha }, 'Ver el día completo')));
   }
   function barraOcupacion(r) {
     const total = Math.max(r.cupos, r.ocupadas, 1);
@@ -486,42 +501,69 @@
   }
   function textoOcupacion(r) {
     if (r.clase === 'cerrado') return 'Sin atención' + (r.motivo ? ': ' + r.motivo : '');
+    if (r.clase === 'nolaborable') return 'Sin cupos';
     if (r.clase === 'sobre') return plural(r.exceso.length, 'cita', 'citas') + ' por reagendar';
     if (r.clase === 'lleno') return 'Lleno (' + r.ocupadas + ' de ' + r.cupos + ')';
-    return plural(r.libres.length, 'libre', 'libres') + ' de ' + r.cupos;
+    return plural(r.ocupadas, 'ocupado', 'ocupados') + ' · ' + plural(r.libres, 'libre', 'libres');
   }
   function listaProximos(dias) {
-    if (!dias.length) return h('div', { class: 'panel vacio-panel' }, 'No hay días de atención configurados.');
     return h('div', { class: 'dias-prox' }, dias.map(function (r) {
       return h('a', { class: 'dia-prox ' + r.clase, href: '#/dia/' + r.fecha }, h('span', { class: 'f' }, mayuscula(fechaMedia(r.fecha))), barraOcupacion(r),
         h('span', { class: 't' }, textoOcupacion(r)));
     }));
   }
+  function leyenda() {
+    return h('div', { class: 'leyenda' }, [['libre', 'Con cupos'], ['pocos', 'Queda 1'], ['lleno', 'Lleno'], ['cerrado', 'Sin atención'], ['sobre', 'Por reagendar']].map(function (x) {
+      return h('span', null, h('i', { class: 'punto ' + x[0] }), x[1]);
+    }));
+  }
 
-  /* ============================== calendario del mes ============================== */
-  function vistaAgenda(main, mes) {
+  /* ============================== calendario ============================== */
+  /**
+   * Rejilla de un mes (domingo primero, como la agenda en Excel): cada día muestra cupos ocupados y disponibles.
+   * op.elegir(fecha) la usa el formulario para elegir la fecha; sin él, cada día lleva a su parte de la lista del mes.
+   */
+  function rejillaMes(mes, op) {
+    const o = op || {};
     const primero = mes + '-01';
     const ultimo = sumarDias(sumarMeses(mes, 1) + '-01', -1);
-    const blancos = diaSemana(primero) % 7;          // domingo primero, como la agenda en Excel
-    let citasMes = 0, libresDesdeHoy = 0;
     const celdas = [];
-    for (let i = 0; i < blancos; i++) celdas.push(h('span', { class: 'cal-dia vacio-dia', 'aria-hidden': 'true' }));
+    for (let i = 0; i < diaSemana(primero) % 7; i++) celdas.push(h('span', { class: 'cal-dia vacio-dia', 'aria-hidden': 'true' }));
     for (let f = primero; f <= ultimo; f = sumarDias(f, 1)) {
       const r = resumenDia(f);
-      citasMes += r.ocupadas;
-      if (f >= hoy()) libresDesdeHoy += r.libres.length;
-      const n = partes(f)[2];
       const pasado = f < hoy();
       let contenido;
-      if (pasado) {   // días pasados: solo cuántas citas hubo
-        contenido = r.ocupadas ? h('span', { class: 'mot' }, plural(r.ocupadas, 'cita', 'citas')) : r.clase === 'cerrado' ? h('span', { class: 'mot' }, r.motivo || 'Sin atención') : null;
-      } else if (r.clase === 'nolaborable') contenido = null;
+      if (pasado) contenido = r.ocupadas ? h('span', { class: 'mot' }, plural(r.ocupadas, 'cita', 'citas')) : r.clase === 'cerrado' ? h('span', { class: 'mot' }, r.motivo || 'Sin atención') : null;
+      else if (r.clase === 'nolaborable') contenido = null;
       else if (r.clase === 'cerrado') contenido = h('span', { class: 'mot' }, r.motivo || 'Sin atención');
-      else contenido = [h('span', { class: 'ocup' }, r.ocupadas + '/' + r.cupos), h('span', { class: 'mot' }, r.clase === 'sobre' ? 'Reagendar' : r.clase === 'lleno' ? 'Lleno' : plural(r.libres.length, 'libre', 'libres')), barraOcupacion(r)];
-      const etiqueta = fechaLarga(f) + ': ' + (pasado ? plural(r.ocupadas, 'cita', 'citas') : r.clase === 'nolaborable' ? 'sin cupos' : textoOcupacion(r));
-      celdas.push(h('a', { class: 'cal-dia ' + (pasado ? (r.cupos || r.ocupadas ? 'pasado' : 'nolaborable pasado') : r.clase) + (f === hoy() ? ' hoy' : ''), href: '#/dia/' + f, 'aria-label': etiqueta, title: etiqueta, 'data-fecha': f },
-        h('span', { class: 'num' }, n, f === hoy() ? h('span', { class: 'marca-hoy' }, 'hoy') : null), contenido));
+      else contenido = [h('span', { class: 'ocup' }, r.ocupadas + '/' + r.cupos),
+        h('span', { class: 'mot' }, r.clase === 'sobre' ? 'Reagendar' : r.clase === 'lleno' ? 'Lleno' : plural(r.libres, 'libre', 'libres')), barraOcupacion(r)];
+      const etiqueta = fechaLarga(f) + ': ' + (pasado ? plural(r.ocupadas, 'cita', 'citas') : textoOcupacion(r));
+      const clase = 'cal-dia ' + (pasado ? (r.cupos || r.ocupadas ? 'pasado' : 'nolaborable pasado') : r.clase) + (f === hoy() ? ' hoy' : '');
+      const numero = h('span', { class: 'num' }, partes(f)[2], f === hoy() ? h('span', { class: 'marca-hoy' }, 'hoy') : null);
+      if (o.elegir) {
+        const permitido = o.permitido(f, r);
+        celdas.push(h('button', { type: 'button', class: clase + (f === o.elegida ? ' elegido' : '') + (permitido ? '' : ' bloqueado'), disabled: !permitido,
+          'aria-pressed': String(f === o.elegida), 'aria-label': etiqueta, title: etiqueta, 'data-fecha': f, onclick: function () { o.elegir(f); } }, numero, contenido));
+      } else {
+        celdas.push(h('a', { class: clase, href: '#/dia/' + f, 'aria-label': etiqueta, title: etiqueta, 'data-fecha': f, onclick: function (ev) {
+          const b = document.querySelector('[data-fechas~="' + f + '"]');
+          if (!b) return;
+          ev.preventDefault();
+          b.scrollIntoView({ block: 'start', behavior: 'smooth' });
+          b.classList.remove('destello'); void b.offsetWidth; b.classList.add('destello');
+        } }, numero, contenido));
+      }
     }
+    return h('div', { class: 'calendario' + (o.elegir ? ' eligiendo' : ''), role: 'grid', 'aria-label': 'Agenda de ' + nombreMes(mes) },
+      CAB_CALENDARIO.map(function (d) { return h('span', { class: 'cal-cab', 'aria-hidden': 'true' }, d); }), celdas);
+  }
+
+  /* ============================== agenda del mes ============================== */
+  function vistaAgenda(main, mes) {
+    const ultimo = sumarDias(sumarMeses(mes, 1) + '-01', -1);
+    let citasMes = 0, libresDesdeHoy = 0;
+    for (let f = mes + '-01'; f <= ultimo; f = sumarDias(f, 1)) { const r = resumenDia(f); citasMes += r.ocupadas; if (f >= hoy()) libresDesdeHoy += r.libres; }
     agregar(main, [
       h('div', { class: 'cab cab-mes' },
         h('a', { class: 'btn', href: '#/agenda/' + sumarMeses(mes, -1), 'aria-label': 'Mes anterior', id: 'mes-ant' }, '‹'),
@@ -529,14 +571,48 @@
         h('a', { class: 'btn', href: '#/agenda/' + sumarMeses(mes, 1), 'aria-label': 'Mes siguiente', id: 'mes-sig' }, '›'),
         mes !== hoy().slice(0, 7) ? h('a', { class: 'btn', href: '#/agenda/' + hoy().slice(0, 7) }, 'Este mes') : null,
         puedeAgendar() ? h('a', { class: 'btn primario', href: '#/agendar' }, '+ Agendar cita') : null),
-      h('div', { class: 'leyenda' }, [['libre', 'Con cupos'], ['pocos', 'Queda 1'], ['lleno', 'Lleno'], ['cerrado', 'Sin atención'], ['sobre', 'Por reagendar']].map(function (x) {
-        return h('span', null, h('i', { class: 'punto ' + x[0] }), x[1]);
-      })),
-      h('div', { class: 'calendario', role: 'grid', 'aria-label': 'Agenda de ' + nombreMes(mes) },
-        CAB_CALENDARIO.map(function (d) { return h('span', { class: 'cal-cab', 'aria-hidden': 'true' }, d); }), celdas),
+      leyenda(),
+      rejillaMes(mes),
       h('p', { class: 'tenue', style: 'margin:12px 2px' }, plural(citasMes, 'cita agendada', 'citas agendadas') + ' en ' + nombreMes(mes) +
-        (ultimo >= hoy() ? ' · ' + plural(libresDesdeHoy, 'cupo libre', 'cupos libres') + ' desde hoy' : '') + '. Toque un día para ver los pacientes.')
+        (ultimo >= hoy() ? ' · ' + plural(libresDesdeHoy, 'cupo libre', 'cupos libres') + ' desde hoy' : '') + '. Toque un día para ir a su lista.'),
+      h('h3', { class: 'seccion-t' }, 'Agenda de ' + nombreMes(mes) + ' por días'),
+      listaDelMes(mes)
     ]);
+  }
+  /** La agenda del mes dividida por días; los días sin atención seguidos se juntan en una línea. */
+  function listaDelMes(mes) {
+    const ultimo = sumarDias(sumarMeses(mes, 1) + '-01', -1);
+    const piezas = [];
+    let cerrado = null;
+    for (let f = mes + '-01'; f <= ultimo; f = sumarDias(f, 1)) {
+      const r = resumenDia(f);
+      if (!r.cupos && !r.ocupadas) {
+        if (!r.especial) continue;
+        if (cerrado && cerrado.motivo === r.motivo && soloDiasSinCupoEntre(cerrado.hasta, f)) { cerrado.hasta = f; cerrado.fechas.push(f); }
+        else { cerrado = { desde: f, hasta: f, motivo: r.motivo, fechas: [f] }; piezas.push(cerrado); }
+        continue;
+      }
+      cerrado = null;
+      piezas.push(r);
+    }
+    if (!piezas.length) return h('div', { class: 'panel vacio-panel' }, 'No hay días de atención en ' + nombreMes(mes) + '.');
+    return h('div', { class: 'lista-mes' }, piezas.map(function (p) {
+      if (p.fechas) {
+        return h('div', { class: 'bloque-cerrado', 'data-fechas': p.fechas.join(' ') }, h('b', null, textoRango(p.desde, p.hasta)), ' · Sin atención' + (p.motivo ? ': ' + p.motivo : ''));
+      }
+      const pasado = p.fecha < hoy();
+      return h('section', { class: 'bloque-dia' + (pasado ? ' pasado' : '') + (p.fecha === hoy() ? ' hoy' : ''), 'data-fechas': p.fecha, id: 'bloque-' + p.fecha },
+        h('div', { class: 'bloque-cab' }, h('a', { href: '#/dia/' + p.fecha, class: 'f' }, mayuscula(fechaLarga(p.fecha))),
+          h('span', { class: 'chip ' + (pasado ? 'gris' : { libre: 'ok', pocos: 'alerta', lleno: 'urg', sobre: 'urg', cerrado: 'gris' }[p.clase] || 'gris') },
+            pasado ? (p.ocupadas ? plural(p.ocupadas, 'cita', 'citas') : 'Sin citas') : textoOcupacion(p)),
+          h('a', { class: 'btn chico', href: '#/dia/' + p.fecha }, 'Abrir día')),
+        p.citas.length ? h('ol', { class: 'filas-dia' }, p.citas.map(function (c, i) {
+          return h('li', { class: i >= p.cupos ? 'exceso' : '' }, h('span', { class: 'cupo-n' }, i + 1),
+            h('span', { class: 'crece' }, h('b', null, c.nombre), h('span', { class: 'tenue' }, ' · exp. ' + (c.expediente || '—')),
+              h('span', { class: 'tenue bloque-tel' }, [c.telefono ? 'Tel. ' + c.telefono : 'Sin teléfono', c.medico, lugarCorto(c.lugar)].filter(Boolean).join(' · '))),
+            i >= p.cupos ? h('span', { class: 'chip urg' }, 'Fuera de cupo') : null);
+        })) : pasado ? null : h('p', { class: 'tenue sin-citas' }, 'Sin citas agendadas.'));
+    }));
   }
 
   /* ============================== agenda del día ============================== */
@@ -544,25 +620,32 @@
     for (let k = 1; k <= 120; k++) { const f = sumarDias(fecha, paso * k); if (esDiaDeAgenda(f)) return f; }
     return sumarDias(fecha, paso);
   }
+  /** Cupos de un día en orden de llegada (los libres al final) y el aviso del estado del día. */
+  function agendaDelDia(fecha, enInicio) {
+    const r = resumenDia(fecha);
+    const futuro = fecha >= hoy();
+    const filas = [];
+    const total = Math.max(r.cupos, r.citas.length);
+    for (let i = 0; i < total; i++) {
+      const c = r.citas[i];
+      if (c) filas.push(tarjetaCita(c, i + 1, i >= r.cupos));
+      else filas.push(h('div', { class: 'slot libre' }, h('div', { class: 'num' }, 'Cupo', h('b', null, i + 1)),
+        h('div', { class: 'cuerpo' }, h('span', { class: 'tenue' }, futuro ? 'Libre' : 'Sin cita'))));
+    }
+    let estado = null;
+    if (r.clase === 'cerrado') estado = h('div', { class: 'aviso info' }, h('strong', null, 'Sin atención: ' + (r.motivo || 'día especial')), r.citas.length ? 'Las citas de este día deben pasarse a otra fecha (botón Modificar).' : 'Este día no tiene cupos de Holter.');
+    else if (r.clase === 'nolaborable' && !r.citas.length) estado = h('div', { class: 'aviso info' }, 'Los ' + NOMBRES_DIA[diaSemana(fecha) - 1] + ' no hay cupos de Holter.');
+    else if (r.exceso.length) estado = h('div', { class: 'aviso alerta' }, h('strong', null, plural(r.exceso.length, 'cita queda', 'citas quedan') + ' fuera de cupo'), 'Este día ahora tiene ' + plural(r.cupos, 'cupo', 'cupos') + (r.motivo ? ' (' + r.motivo + ')' : '') + '. Quedan fuera las últimas en agendarse: páselas a otra fecha.');
+    const agendar = futuro && r.libres && puedeAgendar()
+      ? h('div', { class: 'agendar-dia no-imprimir' }, h('a', { class: 'btn suave', href: '#/agendar/' + fecha }, '+ Agendar en este día'),
+        h('span', { class: 'tenue' }, plural(r.libres, 'cupo libre', 'cupos libres') + ' · el cupo se asigna en el orden en que se agenda')) : null;
+    if (enInicio && !r.citas.length) return h('div', null, estado || h('div', { class: 'panel vacio-panel' }, 'Sin citas agendadas para hoy.'), agendar);
+    return h('div', null, estado, filas.length ? h('div', { class: 'slots' }, filas) : null, agendar);
+  }
   function vistaDia(main, fecha) {
     const r = resumenDia(fecha);
     const canceladas = S.canceladas.get(fecha) || [];
     const futuro = fecha >= hoy();
-    const filas = [];
-    const maxCupo = Math.max(r.cupos, r.citas.reduce(function (m, c) { return Math.max(m, Number(c.cupo)); }, 0));
-    for (let n = 1; n <= maxCupo; n++) {
-      const c = r.citas.filter(function (x) { return Number(x.cupo) === n; })[0];
-      if (c) filas.push(tarjetaCita(c, n > r.cupos));
-      else if (n <= r.cupos) {
-        filas.push(h('div', { class: 'slot libre' }, h('div', { class: 'num' }, 'Cupo', h('b', null, n)),
-          h('div', { class: 'cuerpo' }, h('span', { class: 'tenue' }, futuro ? 'Libre' : 'Sin cita')),
-          futuro && puedeAgendar() ? h('div', { class: 'acciones no-imprimir' }, h('a', { class: 'btn suave chico', href: '#/agendar/' + fecha + '/' + n }, 'Agendar aquí')) : null));
-      }
-    }
-    let estado;
-    if (r.clase === 'cerrado') estado = h('div', { class: 'aviso info' }, h('strong', null, 'Sin atención: ' + (r.motivo || 'día especial')), r.citas.length ? 'Las citas de este día deben pasarse a otra fecha (botón Modificar).' : 'Este día no tiene cupos de Holter.');
-    else if (r.clase === 'nolaborable' && !r.citas.length) estado = h('div', { class: 'aviso info' }, 'Los ' + NOMBRES_DIA[diaSemana(fecha) - 1] + ' no hay cupos de Holter.');
-    else if (r.exceso.length) estado = h('div', { class: 'aviso alerta' }, h('strong', null, plural(r.exceso.length, 'cita queda', 'citas quedan') + ' fuera de cupo'), 'Este día ahora tiene ' + plural(r.cupos, 'cupo', 'cupos') + (r.motivo ? ' (' + r.motivo + ')' : '') + '. Pásela' + (r.exceso.length > 1 ? 's' : '') + ' a otra fecha.');
     agregar(main, [
       h('div', { class: 'solo-imprimir' }, h('h1', null, 'Agenda de Holter · ' + mayuscula(fechaLarga(fecha))), h('p', null, 'Servicio de Cardiología · consulta externa · ' + plural(r.ocupadas, 'paciente', 'pacientes'))),
       h('div', { class: 'cab cab-dia no-imprimir' },
@@ -571,11 +654,10 @@
         h('a', { class: 'btn', href: '#/dia/' + diaVecino(fecha, 1), 'aria-label': 'Día siguiente', id: 'dia-sig' }, '›'),
         h('a', { class: 'btn', href: '#/agenda/' + fecha.slice(0, 7) }, 'Mes'),
         r.citas.length ? h('button', { class: 'btn', onclick: function () { window.print(); } }, 'Imprimir') : null),
-      estado,
-      filas.length ? h('div', { class: 'slots' }, filas) : null,
+      agendaDelDia(fecha, false),
       canceladas.length ? h('details', { class: 'canceladas no-imprimir' }, h('summary', null, plural(canceladas.length, 'cita cancelada', 'citas canceladas') + ' este día'),
         h('ul', { class: 'lista-simple' }, canceladas.map(function (c) {
-          return h('li', null, h('span', { class: 'crece' }, h('b', null, c.nombre), ' · exp. ' + c.expediente + ' · cupo ' + c.cupo,
+          return h('li', null, h('span', { class: 'crece' }, h('b', null, c.nombre), ' · exp. ' + c.expediente,
             h('div', { class: 'tenue' }, 'Motivo: ' + c.motivo_cancelacion + ' · ' + c.modificado_por + ', ' + fechaCorta(c.modificado) + ' ' + c.modificado.slice(11, 16))),
             puedeAgendar() && futuro ? h('button', { class: 'btn chico', onclick: function (ev) { reactivar(c, ev.currentTarget); } }, 'Reactivar') : null);
         }))) : null
@@ -585,11 +667,11 @@
       setTimeout(function () { const el = document.getElementById('cita-' + id); if (el) el.scrollIntoView({ block: 'center' }); }, 0);
     }
   }
-  function tarjetaCita(c, fuera) {
+  function tarjetaCita(c, pos, fuera) {
     const prox = c.proxima_cita;
     const proxAntes = esFecha(prox) && prox <= c.fecha;
     return h('div', { class: 'slot ocupado' + (fuera ? ' exceso' : '') + (S.resaltar === c.id ? ' resaltado' : ''), id: 'cita-' + c.id },
-      h('div', { class: 'num' }, 'Cupo', h('b', null, c.cupo)),
+      h('div', { class: 'num' }, 'Cupo', h('b', null, pos)),
       h('div', { class: 'cuerpo' },
         h('div', { class: 'nombre' }, h('b', null, c.nombre), c.expediente ? h('span', { class: 'chip azul' }, 'Exp. ' + c.expediente) : h('span', { class: 'chip alerta' }, 'Sin expediente'),
           fuera ? h('span', { class: 'chip urg' }, 'Fuera de cupo') : null),
@@ -619,13 +701,13 @@
           integrar(r.cita);
           cerrar();
           pintar();
-          tostada('Cita cancelada. El cupo ' + c.cupo + ' quedó libre.', { accion: { texto: 'Deshacer', fn: function () { reactivar(r.cita); } } });
+          tostada('Cita cancelada. Quedó un cupo libre ese día.', { accion: { texto: 'Deshacer', fn: function () { reactivar(r.cita); } } });
         } catch (e) {
           if (e.code === 'CONFLICTO' && e.datos) { integrar(e.datos.cita); pintar(); }
           mostrarError(err, e);
         }
       } },
-        h('p', { style: 'margin-top:0' }, h('b', null, c.nombre), ' · ', fechaLarga(c.fecha), ', cupo ' + c.cupo + '. El cupo quedará libre para otro paciente.'),
+        h('p', { style: 'margin-top:0' }, h('b', null, c.nombre), ' · ', fechaLarga(c.fecha), '. El cupo quedará libre para otro paciente.'),
         h('div', { class: 'campo' }, h('label', { for: 'can-motivo' }, 'Motivo'), motivo),
         h('div', { class: 'campo' }, h('label', { for: 'can-detalle' }, 'Detalle'), detalle), err, btn);
     });
@@ -635,39 +717,51 @@
       const r = btn ? await conBoton(btn, function () { return api('citas.reactivar', { id: c.id }); }) : await api('citas.reactivar', { id: c.id });
       integrar(r.cita);
       pintar();
-      tostada('Cita reactivada' + (r.cita.cupo !== c.cupo ? ' en el cupo ' + r.cita.cupo : '') + '.');
+      tostada('Cita reactivada.');
     } catch (e) { tostada(e.message, { error: true }); }
   }
 
   /* ============================== agendar / modificar ============================== */
   function nuevoForm(r) {
-    const base = { fecha: '', cupo: '', expediente: '', nombre: '', edad: '', telefono: '', medico: '', lugar: '', lugar_otro: '', proxima: '', abierta: false, observaciones: '' };
+    const base = { fecha: '', expediente: '', nombre: '', edad: '', telefono: '', medico: '', lugar: '', lugar_otro: '', proxima: '', abierta: false, observaciones: '' };
+    let F;
     if (r[0] === 'editar') {
       const c = S.citas.get(r[1]);
       if (!c) return null;
       const otro = c.lugar.indexOf(PREFIJO_OTRO) === 0;
-      return { modo: 'editar', clave: 'editar/' + c.id, id: c.id, modificado: c.modificado, original: c, errores: {}, sucio: false,
-        v: Object.assign(base, { fecha: c.fecha, cupo: c.cupo, expediente: c.expediente, nombre: c.nombre, edad: c.edad, telefono: c.telefono, medico: c.medico,
+      F = { modo: 'editar', clave: 'editar/' + c.id, id: c.id, modificado: c.modificado, original: c, errores: {}, sucio: false,
+        v: Object.assign(base, { fecha: c.fecha, expediente: c.expediente, nombre: c.nombre, edad: c.edad, telefono: c.telefono, medico: c.medico,
           lugar: otro ? OTRO : c.lugar, lugar_otro: otro ? c.lugar.slice(PREFIJO_OTRO.length) : '', proxima: esFecha(c.proxima_cita) ? c.proxima_cita : '',
           abierta: c.proxima_cita === CITA_ABIERTA, observaciones: c.observaciones }) };
+    } else {
+      F = { modo: 'nuevo', clave: r.join('/'), errores: {}, sucio: false, v: base };
+      if (esFecha(r[1]) && r[1] >= hoy()) F.v.fecha = r[1];
+      else { const p = proximosConCupo(hoy(), 1)[0]; if (p) F.v.fecha = p.fecha; }
     }
-    const F = { modo: 'nuevo', clave: r.join('/'), errores: {}, sucio: false, v: base };
-    if (esFecha(r[1]) && r[1] >= hoy()) { F.v.fecha = r[1]; F.v.cupo = /^\d+$/.test(r[2] || '') ? r[2] : ''; }
-    else { const p = proximosConCupo(hoy(), 1)[0]; if (p) F.v.fecha = p.fecha; }
-    ajustarCupo(F);
+    F.mes = (F.v.fecha || hoy()).slice(0, 7);
+    F.textoFecha = F.v.fecha ? fechaCorta(F.v.fecha) : '';
     return F;
   }
-  /** Cupos que se pueden elegir en la fecha del formulario. */
-  function cuposElegibles(F) {
-    const r = resumenDia(F.v.fecha);
-    const libres = r.libres.slice();
-    if (F.modo === 'editar' && F.v.fecha === F.original.fecha && libres.indexOf(Number(F.original.cupo)) < 0) libres.push(Number(F.original.cupo));
-    return libres.sort(function (a, b) { return a - b; });
+  /** ¿Se puede agendar (o mover la cita) en esa fecha? */
+  function fechaPermitida(F, f, r) {
+    const res = r || resumenDia(f);
+    if (F.modo === 'editar' && f === F.original.fecha) return true;   // su propio día: no cambia de lugar
+    return f >= hoy() && res.libres > 0;
   }
-  function ajustarCupo(F) {
-    if (!esFecha(F.v.fecha)) { F.v.cupo = ''; return; }
-    const libres = cuposElegibles(F);
-    if (libres.indexOf(Number(F.v.cupo)) < 0) F.v.cupo = libres.length ? String(libres[0]) : '';
+  /** dd/mm/aaaa → aaaa-mm-dd (o '' si no es una fecha válida). */
+  function leerFechaEscrita(t) {
+    const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(String(t || '').trim());
+    if (!m) return '';
+    const iso = m[3] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2);
+    return esFecha(iso) ? iso : '';
+  }
+  function elegirFecha(F, f) {
+    F.v.fecha = f;
+    F.mes = f.slice(0, 7);
+    F.textoFecha = fechaCorta(f);
+    marcarSucio(F);
+    limpiarError(F, 'fecha');
+    repintarForm();
   }
   function marcarSucio(F) { F.sucio = true; }
   function repintarForm() { pintar(); }
@@ -704,32 +798,44 @@
     if (!F) { main.appendChild(h('div', { class: 'aviso error' }, 'No se encontró la cita. Puede que se haya actualizado la agenda: vuelva al día e inténtelo de nuevo.')); return; }
     if (F.resultado) { vistaExito(main, F); return; }
 
-    // ---- fecha y cupo ----
-    const minimo = F.modo === 'editar' && F.original.fecha < hoy() ? F.original.fecha : hoy();
-    const fecha = h('input', { id: 'in-fecha', type: 'date', value: F.v.fecha, min: minimo,
-      onchange: function (ev) { F.v.fecha = ev.target.value; marcarSucio(F); limpiarError(F, 'fecha'); ajustarCupo(F); repintarForm(); } });
-    const sugeridos = proximosConCupo(hoy(), 6);
-    const rapidos = h('div', { class: 'rapidos', 'aria-label': 'Próximos días con cupo' }, sugeridos.map(function (d) {
-      return h('button', { type: 'button', class: 'rapido', 'aria-pressed': String(d.fecha === F.v.fecha), 'data-fecha': d.fecha,
-        onclick: function () { F.v.fecha = d.fecha; marcarSucio(F); limpiarError(F, 'fecha'); ajustarCupo(F); repintarForm(); } },
-        mayuscula(fechaMedia(d.fecha)) + ' · ' + plural(d.libres.length, 'libre', 'libres'));
-    }));
+    // ---- fecha: calendario del mes o fecha escrita ----
+    const calendarioForm = rejillaMes(F.mes, { elegida: F.v.fecha, permitido: function (f, rd) { return fechaPermitida(F, f, rd); }, elegir: function (f) { elegirFecha(F, f); } });
+    const navMes = h('div', { class: 'cal-nav' },
+      h('button', { type: 'button', class: 'btn', id: 'cal-ant', 'aria-label': 'Mes anterior', disabled: F.mes <= hoy().slice(0, 7),
+        onclick: function () { F.mes = sumarMeses(F.mes, -1); repintarForm(); } }, '‹'),
+      h('b', { 'aria-live': 'polite' }, mayuscula(nombreMes(F.mes))),
+      h('button', { type: 'button', class: 'btn', id: 'cal-sig', 'aria-label': 'Mes siguiente', onclick: function () { F.mes = sumarMeses(F.mes, 1); repintarForm(); } }, '›'),
+      F.v.fecha && F.mes !== F.v.fecha.slice(0, 7) ? h('button', { type: 'button', class: 'btn chico', onclick: function () { F.mes = F.v.fecha.slice(0, 7); repintarForm(); } }, 'Ir a la fecha elegida') : null);
+    const fecha = h('input', { id: 'in-fecha', type: 'text', inputmode: 'numeric', autocomplete: 'off', placeholder: 'dd/mm/aaaa', maxlength: '10', value: F.textoFecha,
+      oninput: function (ev) {
+        // Escribir solo los números: las barras se ponen solas (10122026 → 10/12/2026).
+        const d = ev.target.value.replace(/\D/g, '').slice(0, 8);
+        const t = d.length > 4 ? d.slice(0, 2) + '/' + d.slice(2, 4) + '/' + d.slice(4) : d.length > 2 ? d.slice(0, 2) + '/' + d.slice(2) : d;
+        ev.target.value = t;
+        F.textoFecha = t;
+        marcarSucio(F);
+        const iso = t.length === 10 ? leerFechaEscrita(t) : '';
+        if (iso) { F.v.fecha = iso; F.mes = iso.slice(0, 7); limpiarError(F, 'fecha'); repintarForm(); }
+        else if (t.length === 10) { F.v.fecha = ''; F.errores.fecha = 'Esa fecha no existe. Escríbala como día/mes/año.'; repintarForm(); }
+        else if (F.v.fecha) { F.v.fecha = ''; repintarForm(); }
+      } });
     let estadoFecha = null;
-    const elegibles = esFecha(F.v.fecha) ? cuposElegibles(F) : [];
     if (esFecha(F.v.fecha)) {
       const rd = resumenDia(F.v.fecha);
-      if (rd.cupos === 0) estadoFecha = h('div', { class: 'aviso error' }, rd.especial ? 'El ' + fechaLarga(F.v.fecha) + ' no hay atención (' + rd.motivo + ').' : 'Los ' + NOMBRES_DIA[diaSemana(F.v.fecha) - 1] + ' no hay cupos de Holter.');
-      else if (!elegibles.length) estadoFecha = h('div', { class: 'aviso error' }, 'El ' + fechaLarga(F.v.fecha) + ' ya está lleno. Elija otro día.');
-      else estadoFecha = h('div', { class: 'calculo' }, mayuscula(fechaLarga(F.v.fecha)) + ': ', h('b', null, rd.ocupadas + ' de ' + rd.cupos), ' cupos ocupados.');
+      const mismoDia = F.modo === 'editar' && F.v.fecha === F.original.fecha;
+      if (mismoDia) estadoFecha = h('div', { class: 'calculo' }, 'Sigue en el ' + fechaLarga(F.v.fecha) + ', cupo ' + posicion(F.original) + '. Para reagendarla, elija otra fecha: pasará al final de la lista de ese día.');
+      else if (F.v.fecha < hoy()) estadoFecha = h('div', { class: 'aviso error' }, 'Esa fecha ya pasó.');
+      else if (rd.cupos === 0) estadoFecha = h('div', { class: 'aviso error' }, rd.especial ? 'El ' + fechaLarga(F.v.fecha) + ' no hay atención (' + rd.motivo + ').' : 'Los ' + NOMBRES_DIA[diaSemana(F.v.fecha) - 1] + ' no hay cupos de Holter.');
+      else if (!rd.libres) estadoFecha = h('div', { class: 'aviso error' }, 'El ' + fechaLarga(F.v.fecha) + ' ya está lleno. Elija otro día.');
+      else estadoFecha = h('div', { class: 'calculo', id: 'estado-fecha' }, h('b', null, mayuscula(fechaLarga(F.v.fecha))), ': ' + rd.ocupadas + ' de ' + rd.cupos + ' cupos ocupados. ',
+        h('b', null, 'Será el cupo ' + (rd.ocupadas + 1)), ' (se asigna en el orden en que se agenda).');
     }
-    const cupo = selector(elegibles.length ? elegibles.map(function (n) { return [String(n), 'Cupo ' + n]; }) : [['', '—']], F.v.cupo,
-      { id: 'in-cupo', disabled: !elegibles.length, onchange: function (ev) { F.v.cupo = ev.target.value; marcarSucio(F); } });
 
     // ---- paciente ----
     const hist = historialDe(F.v.expediente, F.id);
     const pendiente = hist.filter(function (c) { return c.estado !== CANCELADA && c.fecha >= hoy(); })[0];
     const avisoExp = pendiente ? h('div', { class: 'aviso alerta', id: 'aviso-pendiente' }, h('strong', null, 'Este expediente ya tiene cita de Holter'),
-      mayuscula(fechaLarga(pendiente.fecha)) + ', cupo ' + pendiente.cupo + ' (' + pendiente.nombre + '). ', h('a', { href: '#/dia/' + pendiente.fecha }, 'Ver ese día'))
+      mayuscula(fechaLarga(pendiente.fecha)) + ', cupo ' + posicion(pendiente) + ' (' + pendiente.nombre + '). ', h('a', { href: '#/dia/' + pendiente.fecha }, 'Ver ese día'))
       : hist.length ? h('div', { class: 'ayuda' }, 'Citas anteriores de este expediente: ' + hist.length + ' (la última, ' + fechaMedia(hist[0].fecha) + ').') : null;
     const expediente = entrada(F, 'expediente', { placeholder: 'Ej. 12345-26', inputmode: 'text', autocapitalize: 'characters', maxlength: '20',
       onchange: function () {
@@ -796,13 +902,11 @@
     const cancelarHref = F.modo === 'editar' ? '#/dia/' + F.original.fecha : '#/';
 
     agregar(main, h('form', { novalidate: true, onsubmit: function (ev) { ev.preventDefault(); enviarCita(F, btn, err); } },
-      F.modo === 'editar' ? h('div', { class: 'form-cab' }, h('h2', null, F.original.nombre), h('p', null, 'Cita del ' + fechaLarga(F.original.fecha) + ', cupo ' + F.original.cupo +
-        '. Para reagendarla, cambie la fecha o el cupo.')) : null,
-      h('section', { class: 'seccion' }, h('h3', null, 'Fecha y cupo'),
-        F.modo === 'nuevo' || F.original.fecha >= hoy() ? rapidos : null,
-        h('div', { class: 'rejilla' },
-          campo(F, 'fecha', 'Fecha del Holter', fecha, { despues: estadoFecha }),
-          campo(F, 'cupo', 'Cupo', cupo, { ayuda: elegibles.length ? plural(elegibles.length, 'cupo disponible', 'cupos disponibles') : '' }))),
+      F.modo === 'editar' ? h('div', { class: 'form-cab' }, h('h2', null, F.original.nombre), h('p', null, 'Cita del ' + fechaLarga(F.original.fecha) + ', cupo ' + posicion(F.original) +
+        '. Para reagendarla, elija otra fecha en el calendario.')) : null,
+      h('section', { class: 'seccion seccion-fecha' }, h('h3', null, 'Fecha del Holter'),
+        navMes, leyenda(), calendarioForm,
+        h('div', { class: 'fila-fecha' }, campo(F, 'fecha', 'Toque un día del calendario o escriba la fecha', fecha, { despues: estadoFecha }))),
       h('section', { class: 'seccion' }, h('h3', null, 'Paciente'),
         h('div', { class: 'rejilla' },
           campo(F, 'expediente', 'Expediente', expediente, { despues: avisoExp }),
@@ -821,9 +925,8 @@
 
   function validarForm(F) {
     const v = F.v, e = {};
-    if (!esFecha(v.fecha)) e.fecha = 'Elija la fecha del Holter.';
-    else if (F.modo === 'nuevo' && v.fecha < hoy()) e.fecha = 'La fecha ya pasó.';
-    else if (!v.cupo) e.fecha = 'Ese día no tiene cupos libres. Elija otro día.';
+    if (!esFecha(v.fecha)) e.fecha = F.textoFecha ? 'Escriba la fecha completa: día/mes/año.' : 'Elija la fecha del Holter.';
+    else if (!fechaPermitida(F, v.fecha)) e.fecha = v.fecha < hoy() ? 'Esa fecha ya pasó.' : 'Ese día no tiene cupos libres. Elija otro día.';
     if (!v.expediente.trim()) e.expediente = 'Escriba el número de expediente.';
     if (v.nombre.trim().length < 3) e.nombre = 'Escriba el nombre completo.';
     if (/^\d+$/.test(v.edad.trim()) && Number(v.edad) > 120) e.edad = 'Revise la edad.';
@@ -834,7 +937,7 @@
   }
   function datosCita(F) {
     const v = F.v;
-    return { fecha: v.fecha, cupo: v.cupo, expediente: v.expediente, nombre: v.nombre, edad: v.edad, telefono: v.telefono, medico: v.medico,
+    return { fecha: v.fecha, expediente: v.expediente, nombre: v.nombre, edad: v.edad, telefono: v.telefono, medico: v.medico,
       lugar: v.lugar === OTRO ? PREFIJO_OTRO + v.lugar_otro.trim() : v.lugar, proxima_cita: v.abierta ? CITA_ABIERTA : v.proxima, observaciones: v.observaciones };
   }
   async function enviarCita(F, btn, err, confirmar) {
@@ -856,10 +959,10 @@
       integrar(r.cita);
       F.enviado = true;
       if (F.modo === 'nuevo') { F.resultado = r.cita; pintar(); window.scrollTo(0, 0); return; }
-      const movida = r.cita.fecha !== F.original.fecha || r.cita.cupo !== F.original.cupo;
+      const movida = r.cita.fecha !== F.original.fecha;
       S.form = null;
       S.resaltar = r.cita.id;
-      tostada(movida ? 'Cita reagendada: ' + fechaMedia(r.cita.fecha) + ', cupo ' + r.cita.cupo + '.' : 'Cambios guardados.');
+      tostada(movida ? 'Cita reagendada al ' + fechaMedia(r.cita.fecha) + ', cupo ' + posicion(S.citas.get(r.cita.id)) + '.' : 'Cambios guardados.');
       location.hash = '#/dia/' + r.cita.fecha;
     } catch (e) {
       if (e.code === 'DUPLICADO') {
@@ -874,12 +977,11 @@
         tostada(e.message, { error: true });
         return;
       }
-      if (e.code === 'CUPO_OCUPADO' || e.code === 'SIN_CUPO') {
+      if (e.code === 'SIN_CUPO') {   // otra persona ocupó el último cupo mientras se llenaba el formulario
         await sincronizar(true);
-        ajustarCupo(F);
-        F.errores = { fecha: e.message };
+        F.errores = { fecha: e.message + ' Elija otro día.' };
         pintar();
-        tostada(e.message + (F.v.cupo ? ' Se eligió el cupo ' + F.v.cupo + '.' : ''), { error: true });
+        tostada(e.message, { error: true });
         return;
       }
       mostrarError(err, e);
@@ -889,7 +991,7 @@
     const c = F.resultado;
     agregar(main, h('div', { class: 'panel exito' }, h('div', { class: 'check', 'aria-hidden': 'true' }, '✓'),
       h('h2', null, 'Cita agendada'),
-      h('p', { class: 'grande-txt' }, h('b', null, mayuscula(fechaLarga(c.fecha))), h('br'), 'Cupo ' + c.cupo),
+      h('p', { class: 'grande-txt' }, h('b', null, mayuscula(fechaLarga(c.fecha))), h('br'), 'Cupo ' + (posicion(S.citas.get(c.id) || c) || c.cupo)),
       h('p', null, c.nombre + ' · expediente ' + c.expediente),
       h('div', { class: 'acciones' },
         h('button', { class: 'btn primario', id: 'btn-copiar', onclick: function () { copiar(textoCita(c), 'Copiado: péguelo en un mensaje para el paciente.'); } }, 'Copiar datos para el paciente'),
@@ -1000,7 +1102,7 @@
     const item = function (c) {
       const can = c.estado === CANCELADA;
       return h('a', { class: 'item-cita' + (can ? ' cancelada' : ''), href: '#/dia/' + c.fecha, onclick: function () { S.resaltar = c.id; } },
-        h('span', { class: 'f' }, h('b', null, mayuscula(fechaMedia(c.fecha))), h('span', { class: 'tenue' }, 'Cupo ' + c.cupo)),
+        h('span', { class: 'f' }, h('b', null, mayuscula(fechaMedia(c.fecha))), h('span', { class: 'tenue' }, can ? 'Cancelada' : 'Cupo ' + posicion(c))),
         h('span', { class: 'crece' }, h('b', { class: 'nom' }, resaltarTexto(c.nombre, palabras)), h('span', { class: 'tenue' }, ' · exp. ', resaltarTexto(c.expediente || '—', [exp])),
           h('span', { class: 'tenue bloque-tel' }, [c.medico, lugarCorto(c.lugar), c.telefono ? 'Tel. ' + c.telefono : ''].filter(Boolean).join(' · '))),
         can ? h('span', { class: 'chip gris' }, 'Cancelada') : c.fecha >= hoy() ? h('span', { class: 'chip ok' }, 'Próxima') : h('span', { class: 'chip azul' }, 'Pasada'));
@@ -1049,46 +1151,65 @@
   }
 
   function panelEspeciales() {
-    const lista = S.config.especiales.filter(function (e) { return S.verPasados || e.fecha >= hoy(); });
-    const ocultos = S.config.especiales.length - lista.length;
-    const fecha = h('input', { type: 'date', id: 'esp-fecha', min: S.verPasados ? null : hoy() });
+    const grupos = agruparEspeciales(S.config.especiales).filter(function (g) { return S.verPasados || g.hasta >= hoy(); });
+    const ocultos = agruparEspeciales(S.config.especiales).length - grupos.length;
+    const desde = h('input', { type: 'date', id: 'esp-desde', min: S.verPasados ? null : hoy() });
+    const hasta = h('input', { type: 'date', id: 'esp-hasta', min: S.verPasados ? null : hoy() });
     const cupos = h('input', { type: 'number', id: 'esp-cupos', min: '0', max: '30', value: '0', inputmode: 'numeric' });
-    const motivo = h('input', { type: 'text', id: 'esp-motivo', maxlength: '80', list: 'motivos-dia', placeholder: 'Ej. Asueto' });
+    const motivo = h('input', { type: 'text', id: 'esp-motivo', maxlength: '80', list: 'motivos-dia', placeholder: 'Ej. Vacaciones' });
     const err = cajaError();
     const btn = h('button', { class: 'btn oscuro', type: 'submit' }, 'Agregar');
-    const eliminar = async function (e, b) {
-      if (!(await preguntar('¿Quitar este día de la lista?', fechaLarga(e.fecha) + ' volverá a tener los cupos normales de los ' + NOMBRES_DIA[diaSemana(e.fecha) - 1] + '.', 'Sí, quitar', 'Cancelar'))) return;
-      try { const r = await conBoton(b, function () { return api('especial.eliminar', { fecha: e.fecha }); }); S.config = r.config; pintar(); tostada('Día quitado de la lista.'); } catch (x) { tostada(x.message, { error: true }); }
+    desde.addEventListener('change', function () { if (!hasta.value || hasta.value < desde.value) hasta.value = desde.value; hasta.min = desde.value; });
+    /** Fechas que se marcarán: una sola, o en un rango solo los días que normalmente tienen cupos (igual que el servidor). */
+    const fechasDe = function (a, b) {
+      const out = [];
+      for (let f = a, i = 0; f <= b && i < 400; f = sumarDias(f, 1), i++) if (a === b || Number(S.config.semana[diaSemana(f)] || 0) > 0) out.push(f);
+      return out;
+    };
+    const quitar = async function (g, b) {
+      const texto = g.fechas.length > 1 ? textoRango(g.desde, g.hasta) + ' (' + plural(g.fechas.length, 'día', 'días') + ') volverá' : fechaLarga(g.desde) + ' volverá';
+      if (!(await preguntar('¿Quitar de la lista?', texto + ' a tener los cupos normales de cada día de la semana.', 'Sí, quitar', 'Cancelar'))) return;
+      try {
+        const r = await conBoton(b, function () { return api('especial.eliminar', { fechas: g.fechas }); });
+        S.config = r.config; pintar(); tostada(g.fechas.length > 1 ? 'Rango quitado de la lista.' : 'Día quitado de la lista.');
+      } catch (x) { tostada(x.message, { error: true }); }
     };
     return h('section', { class: 'panel', id: 'panel-especiales' }, h('h3', null, 'Días sin atención o con cupos distintos'),
-      h('p', { class: 'sub' }, 'Asuetos, vacaciones, mantenimiento del equipo o jornadas con más pacientes. Con 0 cupos el día queda cerrado. Si ese día ya tiene citas, la app las marca para reagendar.'),
-      lista.length ? h('ul', { class: 'lista-simple' }, lista.map(function (e) {
-        const n = citasDia(e.fecha).length;
-        return h('li', null, h('span', { class: 'crece' }, h('b', null, mayuscula(fechaMedia(e.fecha))), ' · ' + (e.cupos ? plural(e.cupos, 'cupo', 'cupos') : 'Sin atención') + ' · ' + e.motivo,
-          n > e.cupos && e.fecha >= hoy() ? h('span', { class: 'chip alerta', style: 'margin-left:8px' }, plural(n - e.cupos, 'cita por reagendar', 'citas por reagendar')) : null),
-          n ? h('a', { class: 'btn chico', href: '#/dia/' + e.fecha }, 'Ver día') : null,
-          h('button', { class: 'btn chico peligro', onclick: function (ev) { eliminar(e, ev.currentTarget); } }, 'Quitar'));
+      h('p', { class: 'sub' }, 'Asuetos, vacaciones, mantenimiento del equipo o jornadas con más pacientes. Puede marcar un día o un rango completo (desde – hasta): en un rango solo se marcan los días que normalmente tienen cupos. Con 0 cupos el día queda cerrado; si ya tenía citas, la app las marca para reagendar.'),
+      grupos.length ? h('ul', { class: 'lista-simple' }, grupos.map(function (g) {
+        const porReagendar = g.fechas.reduce(function (n, f) { return n + (f >= hoy() ? Math.max(0, citasDia(f).length - g.cupos) : 0); }, 0);
+        const conCitas = g.fechas.filter(function (f) { return citasDia(f).length; });
+        return h('li', null, h('span', { class: 'crece' }, h('b', null, textoRango(g.desde, g.hasta)),
+          ' · ' + (g.cupos ? plural(g.cupos, 'cupo', 'cupos') : 'Sin atención') + ' · ' + g.motivo + (g.fechas.length > 1 ? ' · ' + plural(g.fechas.length, 'día', 'días') : ''),
+          porReagendar ? h('span', { class: 'chip alerta', style: 'margin-left:8px' }, plural(porReagendar, 'cita por reagendar', 'citas por reagendar')) : null),
+          conCitas.length ? h('a', { class: 'btn chico', href: '#/dia/' + conCitas[0] }, 'Ver citas') : null,
+          h('button', { class: 'btn chico peligro', onclick: function (ev) { quitar(g, ev.currentTarget); } }, 'Quitar'));
       })) : h('p', { class: 'tenue', style: 'margin:0' }, 'No hay días especiales próximos.'),
       ocultos || S.verPasados ? h('button', { class: 'limpiar', type: 'button', onclick: function () { S.verPasados = !S.verPasados; pintar(); } },
         S.verPasados ? 'Ocultar fechas pasadas' : 'Ver también ' + plural(ocultos, 'fecha pasada', 'fechas pasadas')) : null,
-      h('h3', { style: 'margin-top:18px' }, 'Agregar día'),
+      h('h3', { style: 'margin-top:18px' }, 'Agregar día o rango'),
       h('datalist', { id: 'motivos-dia' }, MOTIVOS_DIA.map(function (m) { return h('option', { value: m }); })),
       h('form', { class: 'fila-form', onsubmit: async function (ev) {
         ev.preventDefault();
         err.textContent = '';
-        if (!esFecha(fecha.value)) { mostrarError(err, new Error('Elija la fecha.')); return; }
-        const n = citasDia(fecha.value).length;
+        if (!esFecha(desde.value)) { mostrarError(err, new Error('Elija la fecha de inicio ("Desde").')); return; }
+        const fin = esFecha(hasta.value) ? hasta.value : desde.value;
+        if (fin < desde.value) { mostrarError(err, new Error('"Hasta" es anterior a "Desde".')); return; }
         const c = Number(cupos.value || 0);
-        if (n > c && !(await preguntar('Ese día ya tiene citas', [fechaLarga(fecha.value) + ' tiene ' + plural(n, 'cita agendada', 'citas agendadas') + ' y quedaría con ' + plural(c, 'cupo', 'cupos') + '.',
-          'Las citas que no quepan quedarán marcadas para reagendar. Avise a esos pacientes.'], 'Guardar de todos modos', 'Cancelar'))) return;
+        const fechas = fechasDe(desde.value, fin);
+        if (!fechas.length) { mostrarError(err, new Error('En ese rango no hay días de atención (según los cupos por día de la semana).')); return; }
+        const afectadas = fechas.reduce(function (n, f) { return n + Math.max(0, citasDia(f).length - c); }, 0);
+        if (afectadas && !(await preguntar('Hay citas en esas fechas', [plural(afectadas, 'cita agendada quedaría', 'citas agendadas quedarían') + ' fuera de cupo.',
+          'Quedarán marcadas para reagendar. Avise a esos pacientes.'], 'Guardar de todos modos', 'Cancelar'))) return;
         try {
-          const r = await conBoton(btn, function () { return api('especial.guardar', { fecha: fecha.value, cupos: cupos.value, motivo: motivo.value }); });
+          const r = await conBoton(btn, function () { return api('especial.guardar', { desde: desde.value, hasta: fin, cupos: cupos.value, motivo: motivo.value }); });
           S.config = r.config;
           pintar();
-          tostada('Día guardado.');
+          tostada(r.dias > 1 ? 'Se marcaron ' + r.dias + ' días de atención.' : 'Día guardado.');
         } catch (x) { mostrarError(err, x); }
       } },
-        h('div', { class: 'campo' }, h('label', { for: 'esp-fecha' }, 'Fecha'), fecha),
+        h('div', { class: 'campo' }, h('label', { for: 'esp-desde' }, 'Desde'), desde),
+        h('div', { class: 'campo' }, h('label', { for: 'esp-hasta' }, 'Hasta (opcional)'), hasta),
         h('div', { class: 'campo chico' }, h('label', { for: 'esp-cupos' }, 'Cupos'), cupos),
         h('div', { class: 'campo' }, h('label', { for: 'esp-motivo' }, 'Motivo'), motivo), btn), err);
   }
@@ -1265,10 +1386,7 @@
     $app.appendChild(h('p', { class: 'cargando-inicial' }, 'Entrando desde SIC…'));
     guardarToken('');
     api('sso.canjear', { pase: paseSIC }).then(function (r) {
-      S.token = r.token;
-      S.usuario = r.usuario;
-      guardarToken(r.token);
-      return Promise.resolve(iniciar()).catch(function (e) {
+      return entrar(r).catch(function (e) {
         if (e.code === 'SESION') return;
         if (e.code === 'RED') pintarAcceso(e.message); else cerrarSesion(e.message);
       });
